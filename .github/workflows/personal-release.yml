@@ -1,0 +1,155 @@
+name: Personal Release
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      sync_mode:
+        description: 'Upstream ref to rebase onto'
+        type: choice
+        default: 'latest_release'
+        options:
+          - latest_release
+          - main
+      force_build:
+        description: 'Build and upload release even if tag already exists'
+        type: boolean
+        default: false
+
+concurrency:
+  group: personal-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync_and_release:
+    if: github.repository != 'mihonapp/mihon'
+    name: Sync & Build Release
+    runs-on: 'ubuntu-26.04'
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout personal branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: personal
+          fetch-depth: 0
+
+      - name: Check upstream release
+        id: check
+        run: |
+          set -euo pipefail
+          SYNC_MODE="${{ github.event.inputs.sync_mode || 'latest_release' }}"
+          FORCE_BUILD="${{ github.event.inputs.force_build || 'false' }}"
+          UPSTREAM_TAG=$(gh release view --repo mihonapp/mihon --json tagName -q .tagName)
+          FORK_TAG=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName 2>/dev/null || echo "")
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "fork_tag=$FORK_TAG" >> "$GITHUB_OUTPUT"
+          echo "sync_mode=$SYNC_MODE" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE_BUILD" = "true" ] || [ "$SYNC_MODE" = "main" ] || [ "$UPSTREAM_TAG" != "$FORK_TAG" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync personal branch with upstream
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/mihonapp/mihon.git
+          git fetch upstream main --tags
+
+          if [ "${{ steps.check.outputs.sync_mode }}" = "main" ]; then
+            TARGET_REF="upstream/main"
+          else
+            TARGET_REF="refs/tags/${{ steps.check.outputs.upstream_tag }}"
+          fi
+
+          CURRENT_BASE=$(git merge-base HEAD upstream/main)
+          if ! git merge-base --is-ancestor "$TARGET_REF" "$CURRENT_BASE"; then
+            git checkout -B personal
+            if ! git rebase --onto "$TARGET_REF" "$CURRENT_BASE" personal; then
+              CONFLICTS=$(git diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')
+              git rebase --abort || true
+              ISSUE_TITLE="Rebase conflict syncing personal onto $TARGET_REF"
+              EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number -q '.[0].number // empty')
+              if [ -z "$EXISTING" ]; then
+                gh issue create \
+                  --repo "${{ github.repository }}" \
+                  --title "$ISSUE_TITLE" \
+                  --body "Automatic rebase of \`personal\` onto \`$TARGET_REF\` hit conflicts in:
+
+          $CONFLICTS
+
+          Resolve locally with \`git fetch origin && git checkout personal && git rebase --onto $TARGET_REF $CURRENT_BASE personal\`, then push \`personal\` and re-run the **Personal Release** workflow."
+              fi
+              exit 1
+            fi
+          fi
+
+      - name: Set up JDK
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version-file: .github/.java-version
+          distribution: temurin
+
+      - name: Set up Gradle
+        if: steps.check.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Decode signing keystore
+        if: steps.check.outputs.should_build == 'true'
+        run: echo "$SIGNING_KEY" | base64 -d > "${{ runner.temp }}/personal.keystore"
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+
+      - name: Build signed release APKs
+        if: steps.check.outputs.should_build == 'true'
+        run: ./gradlew assembleRelease -Penable-updater=true
+        env:
+          MIHON_GITHUB_RELEASE: 'true'
+          storeFile: ${{ runner.temp }}/personal.keystore
+          storePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyAlias: ${{ secrets.ALIAS }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Package and publish GitHub release
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
+          TAG="v${VERSION_NAME}"
+
+          mkdir -p release-apks
+          cp app/build/outputs/apk/release/app-universal-release.apk "release-apks/mihon-${TAG}.apk"
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "release-apks/mihon-arm64-v8a-${TAG}.apk"
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk "release-apks/mihon-armeabi-v7a-${TAG}.apk"
+          cp app/build/outputs/apk/release/app-x86-release.apk "release-apks/mihon-x86-${TAG}.apk"
+          cp app/build/outputs/apk/release/app-x86_64-release.apk "release-apks/mihon-x86_64-${TAG}.apk"
+
+          UPSTREAM_NOTES=$(gh release view "${{ steps.check.outputs.upstream_tag }}" --repo mihonapp/mihon --json body -q .body 2>/dev/null || echo "")
+          NOTES_FILE="${{ runner.temp }}/release-notes.md"
+          cat <<EOF > "$NOTES_FILE"
+          Personal signed build of Mihon \`$TAG\` from branch \`personal\`.
+
+          $UPSTREAM_NOTES
+          EOF
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-apks/*.apk --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" release-apks/*.apk \
+              --repo "${{ github.repository }}" \
+              --target personal \
+              --title "Mihon $TAG (Personal)" \
+              --notes-file "$NOTES_FILE"
+          fi
