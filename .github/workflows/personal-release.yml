@@ -33,6 +33,39 @@ jobs:
       GH_TOKEN: ${{ github.token }}
 
     steps:
+      - name: Sync fork branches with upstream
+        run: |
+          set -euo pipefail
+          sync_branch() {
+            local branch="$1"
+            local output
+            if output=$(gh api -X POST "repos/${{ github.repository }}/merge-upstream" -f "branch=$branch" 2>&1); then
+              echo "Synced $branch: $output"
+            else
+              echo "Failed to sync $branch: $output"
+              if [ "$branch" = "personal" ]; then
+                ISSUE_TITLE="Sync conflict on personal with mihonapp/mihon:main"
+                EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number -q '.[0].number // empty' 2>/dev/null || true)
+                if [ -z "$EXISTING" ]; then
+                  gh issue create \
+                    --repo "${{ github.repository }}" \
+                    --title "$ISSUE_TITLE" \
+                    --body "Automatic fork sync of \`personal\` with \`mihonapp/mihon:main\` failed:
+
+          \`\`\`
+          $output
+          \`\`\`
+
+          Resolve locally with \`git fetch origin && git checkout personal && git rebase origin/main\`, then push \`personal\`." || true
+                fi
+                return 1
+              fi
+            fi
+          }
+
+          sync_branch main
+          sync_branch personal
+
       - name: Checkout personal branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
