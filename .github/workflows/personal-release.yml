@@ -68,29 +68,47 @@ jobs:
 
           if [ "${{ steps.check.outputs.sync_mode }}" = "main" ]; then
             TARGET_REF="upstream/main"
+            SHOULD_REBASE=true
           else
-            TARGET_REF="refs/tags/${{ steps.check.outputs.upstream_tag }}"
+            LOCAL_VER=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
+            UPSTREAM_VER="${{ steps.check.outputs.upstream_tag }}"
+            UPSTREAM_VER="${UPSTREAM_VER#v}"
+            HIGHER=$(printf '%s\n%s\n' "$LOCAL_VER" "$UPSTREAM_VER" | sort -V | tail -n 1)
+            if [ "$UPSTREAM_VER" != "$LOCAL_VER" ] && [ "$HIGHER" = "$UPSTREAM_VER" ]; then
+              MAIN_VER=$(git show upstream/main:app/build.gradle.kts | sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' | head -n 1)
+              MAIN_HIGHER=$(printf '%s\n%s\n' "$MAIN_VER" "$UPSTREAM_VER" | sort -V | tail -n 1)
+              if [ "$MAIN_HIGHER" = "$MAIN_VER" ] && [ "$MAIN_VER" = "$UPSTREAM_VER" ] || [ "$MAIN_VER" != "$UPSTREAM_VER" -a "$MAIN_HIGHER" = "$MAIN_VER" ]; then
+                TARGET_REF="upstream/main"
+              else
+                TARGET_REF="refs/tags/${{ steps.check.outputs.upstream_tag }}"
+              fi
+              SHOULD_REBASE=true
+            else
+              SHOULD_REBASE=false
+            fi
           fi
 
-          CURRENT_BASE=$(git merge-base HEAD upstream/main)
-          if ! git merge-base --is-ancestor "$TARGET_REF" "$CURRENT_BASE"; then
-            git checkout -B personal
-            if ! git rebase --onto "$TARGET_REF" "$CURRENT_BASE" personal; then
-              CONFLICTS=$(git diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')
-              git rebase --abort || true
-              ISSUE_TITLE="Rebase conflict syncing personal onto $TARGET_REF"
-              EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number -q '.[0].number // empty')
-              if [ -z "$EXISTING" ]; then
-                gh issue create \
-                  --repo "${{ github.repository }}" \
-                  --title "$ISSUE_TITLE" \
-                  --body "Automatic rebase of \`personal\` onto \`$TARGET_REF\` hit conflicts in:
+          if [ "$SHOULD_REBASE" = "true" ]; then
+            CURRENT_BASE=$(git merge-base HEAD upstream/main)
+            if ! git merge-base --is-ancestor "$TARGET_REF" "$CURRENT_BASE"; then
+              git checkout -B personal
+              if ! git rebase --onto "$TARGET_REF" "$CURRENT_BASE" personal; then
+                CONFLICTS=$(git diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')
+                git rebase --abort || true
+                ISSUE_TITLE="Rebase conflict syncing personal onto $TARGET_REF"
+                EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number -q '.[0].number // empty' 2>/dev/null || true)
+                if [ -z "$EXISTING" ]; then
+                  gh issue create \
+                    --repo "${{ github.repository }}" \
+                    --title "$ISSUE_TITLE" \
+                    --body "Automatic rebase of \`personal\` onto \`$TARGET_REF\` hit conflicts in:
 
           $CONFLICTS
 
-          Resolve locally with \`git fetch origin && git checkout personal && git rebase --onto $TARGET_REF $CURRENT_BASE personal\`, then push \`personal\` and re-run the **Personal Release** workflow."
+          Resolve locally with \`git fetch origin && git checkout personal && git rebase --onto $TARGET_REF $CURRENT_BASE personal\`, then push \`personal\` and re-run the **Personal Release** workflow." || true
+                fi
+                exit 1
               fi
-              exit 1
             fi
           fi
 
