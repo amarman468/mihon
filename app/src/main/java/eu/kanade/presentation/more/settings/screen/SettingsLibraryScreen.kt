@@ -335,7 +335,10 @@ private fun CustomAutoUpdateIntervalDialog(
         text = {
             OutlinedTextField(
                 value = text,
-                onValueChange = { value -> text = value.filter(Char::isDigit) },
+                onValueChange = { value ->
+                    val digits = value.filter(Char::isDigit)
+                    if (digits.length <= 4) text = digits
+                },
                 label = { Text(text = stringResource(MR.strings.pref_library_update_interval_custom_hint)) },
                 supportingText = if (showError) {
                     { Text(text = stringResource(MR.strings.pref_library_update_interval_custom_error)) }
