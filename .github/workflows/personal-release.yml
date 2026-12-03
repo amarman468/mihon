@@ -34,29 +34,44 @@ jobs:
 
     steps:
       - name: Sync fork branches with upstream
+        env:
+          SYNC_GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
         run: |
           set -euo pipefail
+          ISSUE_TITLE="Sync conflict on personal with mihonapp/mihon:main"
+
           sync_branch() {
             local branch="$1"
             local output
-            if output=$(gh api -X POST "repos/${{ github.repository }}/merge-upstream" -f "branch=$branch" 2>&1); then
+            if output=$(GH_TOKEN="$SYNC_GH_TOKEN" gh api -X POST "repos/${{ github.repository }}/merge-upstream" -f "branch=$branch" 2>&1); then
               echo "Synced $branch: $output"
+              if [ "$branch" = "personal" ]; then
+                for num in $(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number -q '.[].number' 2>/dev/null || true); do
+                  gh issue close "$num" --repo "${{ github.repository }}" --reason completed --comment "Auto-closed: \`personal\` is now synced with \`mihonapp/mihon:main\`." || true
+                done
+              fi
             else
               echo "Failed to sync $branch: $output"
               if [ "$branch" = "personal" ]; then
-                ISSUE_TITLE="Sync conflict on personal with mihonapp/mihon:main"
                 EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number -q '.[0].number // empty' 2>/dev/null || true)
                 if [ -z "$EXISTING" ]; then
-                  gh issue create \
-                    --repo "${{ github.repository }}" \
-                    --title "$ISSUE_TITLE" \
-                    --body "Automatic fork sync of \`personal\` with \`mihonapp/mihon:main\` failed:
+                  if echo "$output" | grep -q 'workflows.*permission'; then
+                    BODY="Upstream updated \`.github/workflows/*\`, which GitHub's default \`GITHUB_TOKEN\` cannot sync automatically.
+
+          Click **Sync fork** on \`personal\` in the GitHub UI (or add a \`SYNC_TOKEN\` repository secret with \`repo\` + \`workflow\` scopes), then re-run **Personal Release**."
+                  else
+                    BODY="Automatic fork sync of \`personal\` with \`mihonapp/mihon:main\` failed:
 
           \`\`\`
           $output
           \`\`\`
 
-          Resolve locally with \`git fetch origin && git checkout personal && git rebase origin/main\`, then push \`personal\`." || true
+          Resolve locally with \`git fetch origin && git checkout personal && git rebase origin/main\`, then push \`personal\`."
+                  fi
+                  gh issue create \
+                    --repo "${{ github.repository }}" \
+                    --title "$ISSUE_TITLE" \
+                    --body "$BODY" || true
                 fi
                 return 1
               fi
@@ -110,7 +125,7 @@ jobs:
             if [ "$UPSTREAM_VER" != "$LOCAL_VER" ] && [ "$HIGHER" = "$UPSTREAM_VER" ]; then
               MAIN_VER=$(git show upstream/main:app/build.gradle.kts | sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' | head -n 1)
               MAIN_HIGHER=$(printf '%s\n%s\n' "$MAIN_VER" "$UPSTREAM_VER" | sort -V | tail -n 1)
-              if [ "$MAIN_HIGHER" = "$MAIN_VER" ] && [ "$MAIN_VER" = "$UPSTREAM_VER" ] || [ "$MAIN_VER" != "$UPSTREAM_VER" -a "$MAIN_HIGHER" = "$MAIN_VER" ]; then
+              if [ "$MAIN_HIGHER" = "$MAIN_VER" ]; then
                 TARGET_REF="upstream/main"
               else
                 TARGET_REF="refs/tags/${{ steps.check.outputs.upstream_tag }}"
